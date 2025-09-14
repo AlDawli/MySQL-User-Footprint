@@ -1,0 +1,338 @@
+# Sigma Rules for MySQL Security Events
+
+---
+title: MySQL Privileged User Creation
+id: mysql-privileged-user-creation
+status: experimental
+description: Detects creation of MySQL users with elevated privileges
+author: Security Team
+date: 2024/01/15
+tags:
+  - attack.privilege_escalation
+  - attack.t1078
+logsource:
+  category: database
+  product: mysql
+detection:
+  selection_create:
+    event_type: "general_log"
+    command_type: "Query"
+    query|contains:
+      - "CREATE USER"
+      - "create user"
+  selection_grant:
+    query|contains:
+      - "GRANT ALL"
+      - "GRANT SUPER"
+      - "GRANT CREATE USER"
+      - "GRANT GRANT OPTION"
+      - "WITH GRANT OPTION"
+  condition: selection_create or selection_grant
+falsepositives:
+  - Administrative user creation during maintenance
+level: high
+
+---
+title: MySQL Suspicious Login Activity
+id: mysql-suspicious-login
+status: experimental  
+description: Detects suspicious MySQL login patterns
+author: Security Team
+date: 2024/01/15
+tags:
+  - attack.credential_access
+  - attack.t1110
+logsource:
+  category: database
+  product: mysql
+detection:
+  selection_failed_login:
+    command_type: "Connect"
+    query|contains: "Access denied"
+  selection_new_host:
+    event_type: "recent_connections"
+    # This would be enriched with baseline data
+  selection_root_remote:
+    user_host|contains: "root"
+    remote_host|regex: "^(?!127\\.0\\.0\\.1|localhost).*"
+  condition: selection_failed_login or selection_new_host or selection_root_remote
+falsepositives:
+  - Legitimate remote administration
+  - Application connection from new servers
+level: medium
+
+---
+title: MySQL Data Exfiltration Attempt
+id: mysql-data-exfiltration
+status: experimental
+description: Detects potential data exfiltration via MySQL
+author: Security Team
+date: 2024/01/15
+tags:
+  - attack.exfiltration
+  - attack.t1041
+logsource:
+  category: database
+  product: mysql
+detection:
+  selection:
+    event_type: "general_log"
+    query|contains:
+      - "INTO OUTFILE"
+      - "INTO DUMPFILE"
+      - "LOAD_FILE("
+      - "SELECT * FROM"
+    is_suspicious: true
+  condition: selection
+falsepositives:
+  - Legitimate backup operations
+  - Data export for reporting
+level: high
+
+---
+title: MySQL Information Schema Reconnaissance  
+id: mysql-info-schema-recon
+status: experimental
+description: Detects reconnaissance queries against information schema
+author: Security Team
+date: 2024/01/15
+tags:
+  - attack.discovery
+  - attack.t1082
+logsource:
+  category: database
+  product: mysql
+detection:
+  selection:
+    event_type: "general_log"
+    query|contains:
+      - "information_schema.tables"
+      - "information_schema.columns" 
+      - "information_schema.user_privileges"
+      - "mysql.user"
+      - "SHOW GRANTS"
+  condition: selection
+falsepositives:
+  - Administrative queries
+  - Application schema discovery
+level: medium
+
+---
+title: MySQL Anomalous User Behavior
+id: mysql-user-anomaly
+status: experimental
+description: Detects anomalous behavior from known users
+author: Security Team  
+date: 2024/01/15
+tags:
+  - attack.lateral_movement
+  - attack.t1078
+logsource:
+  category: database
+  product: mysql
+detection:
+  selection_time:
+    # Outside normal business hours
+    timestamp|regex: "T(0[0-7]|1[8-9]|2[0-3]):"
+  selection_query:
+    is_suspicious: true
+  selection_host:
+    # New host for existing user (would need baseline)
+    event_type: "processlist"
+  condition: selection_time and (selection_query or selection_host)
+falsepositives:
+  - Legitimate after-hours maintenance
+  - New application servers
+level: medium
+
+# Elasticsearch/ECS Query Examples
+
+# High-Priority Alert: Privileged User Creation
+POST /mysql-security-*/_search
+{
+  "query": {
+    "bool": {
+      "must": [
+        {
+          "range": {
+            "@timestamp": {
+              "gte": "now-1h"
+            }
+          }
+        },
+        {
+          "terms": {
+            "mysql.command_type": ["Query"]
+          }
+        },
+        {
+          "bool": {
+            "should": [
+              {
+                "wildcard": {
+                  "mysql.query": "*CREATE USER*"
+                }
+              },
+              {
+                "wildcard": {
+                  "mysql.query": "*GRANT ALL*"
+                }
+              },
+              {
+                "wildcard": {
+                  "mysql.query": "*GRANT SUPER*"
+                }
+              }
+            ]
+          }
+        }
+      ]
+    }
+  },
+  "aggs": {
+    "by_user": {
+      "terms": {
+        "field": "mysql.user",
+        "size": 10
+      }
+    },
+    "by_host": {
+      "terms": {
+        "field": "mysql.remote_host",
+        "size": 10
+      }
+    }
+  }
+}
+
+# Anomaly Detection: New Host for Existing User
+POST /mysql-security-*/_search
+{
+  "query": {
+    "bool": {
+      "must": [
+        {
+          "range": {
+            "@timestamp": {
+              "gte": "now-24h"
+            }
+          }
+        },
+        {
+          "exists": {
+            "field": "mysql.remote_host"
+          }
+        }
+      ]
+    }
+  },
+  "aggs": {
+    "user_host_combinations": {
+      "composite": {
+        "sources": [
+          {
+            "user": {
+              "terms": {
+                "field": "mysql.user"
+              }
+            }
+          },
+          {
+            "host": {
+              "terms": {
+                "field": "mysql.remote_host"
+              }
+            }
+          }
+        ]
+      },
+      "aggs": {
+        "first_seen": {
+          "min": {
+            "field": "@timestamp"
+          }
+        },
+        "connection_count": {
+          "value_count": {
+            "field": "@timestamp"
+          }
+        }
+      }
+    }
+  }
+}
+
+# Splunk Search Queries
+
+# High-Priority: MySQL User Creation and Privilege Grants
+index=mysql sourcetype=mysql_security 
+(query="*CREATE USER*" OR query="*GRANT ALL*" OR query="*GRANT SUPER*" OR query="*WITH GRANT OPTION*")
+| eval severity=case(
+    match(query, "(?i)grant\s+all"), "critical",
+    match(query, "(?i)grant\s+super"), "critical", 
+    match(query, "(?i)create\s+user"), "high",
+    1=1, "medium"
+)
+| stats count, earliest(_time) as first_time, latest(_time) as last_time, values(query) as queries by user, remote_host, severity
+| convert ctime(first_time) ctime(last_time)
+| sort -severity, -count
+
+# Failed Login Analysis
+index=mysql sourcetype=mysql_security command_type="Connect" 
+(query="*Access denied*" OR query="*authentication failure*")
+| rex field=query "Access denied for user '(?<failed_user>[^']+)'@'(?<source_host>[^']+)'"
+| stats count as failed_attempts, dc(source_host) as unique_hosts, values(source_host) as hosts by failed_user
+| where failed_attempts > 5 OR unique_hosts > 3
+| sort -failed_attempts
+
+# Data Exfiltration Detection
+index=mysql sourcetype=mysql_security is_suspicious=true
+(query="*INTO OUTFILE*" OR query="*LOAD_FILE*" OR query="*SELECT * FROM*")
+| eval exfil_type=case(
+    match(query, "(?i)into\s+outfile"), "file_export",
+    match(query, "(?i)load_file"), "file_read",
+    match(query, "(?i)select\s+\*"), "bulk_select",
+    1=1, "other"
+)
+| stats count, values(query) as queries by user, remote_host, exfil_type
+| sort -count
+
+# User Behavior Baseline and Anomaly Detection
+index=mysql sourcetype=mysql_security earliest=-7d@d latest=-1d@d
+| stats dc(remote_host) as baseline_hosts, 
+        values(remote_host) as known_hosts,
+        dc(command_type) as baseline_commands,
+        avg(eval(if(is_suspicious="true",1,0))) as baseline_suspicious_rate 
+        by user
+| outputlookup mysql_user_baseline.csv
+
+# Real-time Anomaly Detection (run against current data)
+index=mysql sourcetype=mysql_security earliest=-1h@h
+| lookup mysql_user_baseline.csv user OUTPUT baseline_hosts, known_hosts, baseline_suspicious_rate
+| eval new_host=if(isnull(mvfind(known_hosts, remote_host)), "true", "false"),
+       current_suspicious_rate=if(is_suspicious="true", 1, 0)
+| where new_host="true" OR current_suspicious_rate > (baseline_suspicious_rate * 2)
+| stats count, 
+        values(remote_host) as current_hosts,
+        avg(current_suspicious_rate) as current_susp_rate,
+        max(baseline_suspicious_rate) as baseline_susp_rate 
+        by user
+| eval anomaly_score=case(
+    current_susp_rate > (baseline_susp_rate * 3), 10,
+    current_susp_rate > (baseline_susp_rate * 2), 7,
+    count > 100, 5,
+    1=1, 3
+)
+| where anomaly_score >= 7
+| sort -anomaly_score
+
+# Investigation Query: User Timeline
+index=mysql sourcetype=mysql_security user="suspicious_user"
+| eval event_category=case(
+    match(query, "(?i)create\s+user|grant|revoke"), "privilege",
+    match(query, "(?i)select|insert|update|delete"), "data_access", 
+    match(query, "(?i)connect|quit"), "session",
+    1=1, "other"
+)
+| sort _time
+| table _time, user, remote_host, command_type, event_category, query, is_suspicious
